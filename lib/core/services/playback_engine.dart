@@ -15,6 +15,10 @@ abstract class PlaybackEngine {
   Future<PlaybackResult<void>> stop();
   Future<PlaybackResult<void>> seek(Duration position);
   Future<PlaybackResult<void>> setVolume(double volume);
+  Future<PlaybackResult<void>> setDuckMultiplier(
+    double multiplier, {
+    Duration duration = Duration.zero,
+  });
   Future<PlaybackResult<void>> mute();
   Future<PlaybackResult<void>> unmute();
   Future<PlaybackResult<void>> next();

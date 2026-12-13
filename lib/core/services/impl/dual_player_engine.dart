@@ -7,6 +7,7 @@ import '../playback_result.dart';
 import '../platform_audio_backend.dart';
 import '../logger_service.dart';
 import '../stream_resolver.dart';
+import '../duck_volume_controller.dart';
 import '../../errors/failures.dart';
 import '../../../domain/entities/song.dart';
 import '../../../domain/entities/queue.dart';
@@ -33,8 +34,8 @@ class DualPlayerEngine implements PlaybackEngine {
   StreamSubscription? _subB;
   String? _currentlyLoadingSongId;
 
-  double _masterVolume = 1.0;
-  bool _isMuted = false;
+  final DuckVolumeController _volumeController = DuckVolumeController();
+  int _playAbortToken = 0;
 
   Timer? _crossfadeTimer;
   Timer? _standbyInitTimer;
@@ -73,8 +74,7 @@ class DualPlayerEngine implements PlaybackEngine {
     if (_isCrossfading) {
       _isCrossfading = false;
       _standbyBackend.stop();
-      final targetVol = _isMuted ? 0.0 : _masterVolume;
-      _activeBackend.setVolume(targetVol);
+      _activeBackend.setVolume(_volumeController.effectiveVolume);
     }
   }
 
@@ -119,6 +119,7 @@ class DualPlayerEngine implements PlaybackEngine {
   Future<PlaybackResult<void>> dispose() =>
       _runSafe('dispose', () async {
         _cancelCrossfade();
+        _volumeController.dispose();
         _standbyInitTimer?.cancel();
         _standbyInitTimer = null;
         await _subA?.cancel();
@@ -172,7 +173,7 @@ class DualPlayerEngine implements PlaybackEngine {
           return;
         }
 
-        final targetVol = _isMuted ? 0.0 : _masterVolume;
+        final targetVol = _volumeController.effectiveVolume;
         await _activeBackend.load(audioPath);
         if (requestId != _playbackRequestId) {
           await _activeBackend.stop();
@@ -188,6 +189,7 @@ class DualPlayerEngine implements PlaybackEngine {
   @override
   Future<PlaybackResult<void>> pause() =>
       _runSafe('pause', () async {
+        _playAbortToken++;
         _cancelCrossfade();
         await _activeBackend.pause();
       });
@@ -199,6 +201,7 @@ class DualPlayerEngine implements PlaybackEngine {
   @override
   Future<PlaybackResult<void>> stop() =>
       _runSafe('stop', () async {
+        _playAbortToken++;
         _playbackRequestId++;
         _cancelCrossfade();
         await _activeBackend.stop();
@@ -215,17 +218,34 @@ class DualPlayerEngine implements PlaybackEngine {
   @override
   Future<PlaybackResult<void>> setVolume(double volume) =>
       _runSafe('setVolume', () async {
-        _masterVolume = volume;
-        final targetVol = _isMuted ? 0.0 : _masterVolume;
+        _volumeController.setMasterVolume(volume);
+        final targetVol = _volumeController.effectiveVolume;
         if (!_isCrossfading) {
           await _activeBackend.setVolume(targetVol);
         }
       });
 
   @override
+  Future<PlaybackResult<void>> setDuckMultiplier(
+    double multiplier, {
+    Duration duration = Duration.zero,
+  }) =>
+      _runSafe('setDuckMultiplier', () async {
+        await _volumeController.animateTo(
+          multiplier,
+          duration: duration,
+          onStep: (effectiveVol) async {
+            if (!_isCrossfading) {
+              await _activeBackend.setVolume(effectiveVol);
+            }
+          },
+        );
+      });
+
+  @override
   Future<PlaybackResult<void>> mute() =>
       _runSafe('mute', () async {
-        _isMuted = true;
+        _volumeController.setMuted(true);
         await _activeBackend.mute();
         await _standbyBackend.mute();
       });
@@ -233,8 +253,8 @@ class DualPlayerEngine implements PlaybackEngine {
   @override
   Future<PlaybackResult<void>> unmute() =>
       _runSafe('unmute', () async {
-        _isMuted = false;
-        final targetVol = _masterVolume;
+        _volumeController.setMuted(false);
+        final targetVol = _volumeController.effectiveVolume;
         if (!_isCrossfading) {
           await _activeBackend.setVolume(targetVol);
         }
@@ -301,11 +321,13 @@ class DualPlayerEngine implements PlaybackEngine {
           _cancelCrossfade();
           _queue = queue.copyWith(currentIndex: nextIndex);
           _queueController.add(_queue!);
+          final playToken = _playAbortToken;
           final loadResult = await load(_queue!.songs[nextIndex]);
           if (loadResult is PlaybackFailureResult) {
             await next(isManual: false);
             return;
           }
+          if (playToken != _playAbortToken) return;
           await play();
         }
       });
@@ -316,7 +338,6 @@ class DualPlayerEngine implements PlaybackEngine {
 
     final requestId = ++_playbackRequestId;
     final incomingSong = queue.songs[nextIndex];
-    final targetMasterVol = _isMuted ? 0.0 : _masterVolume;
 
     try {
       final audioPath = await _resolveAudioPath(incomingSong);
@@ -330,11 +351,13 @@ class DualPlayerEngine implements PlaybackEngine {
         _cancelCrossfade();
         _queue = queue.copyWith(currentIndex: nextIndex);
         _queueController.add(_queue!);
+        final playToken = _playAbortToken;
         final loadResult = await load(queue.songs[nextIndex]);
         if (loadResult is PlaybackFailureResult) {
           await next(isManual: false);
           return;
         }
+        if (playToken != _playAbortToken) return;
         await play();
         return;
       }
@@ -370,6 +393,7 @@ class DualPlayerEngine implements PlaybackEngine {
 
         currentStep++;
         final progress = (currentStep / totalSteps).clamp(0.0, 1.0);
+        final targetMasterVol = _volumeController.effectiveVolume;
 
         final activeVol = targetMasterVol * (1.0 - progress);
         final standbyVol = targetMasterVol * progress;
@@ -435,7 +459,9 @@ class DualPlayerEngine implements PlaybackEngine {
 
         _queue = queue.copyWith(currentIndex: prevIndex);
         _queueController.add(_queue!);
+        final playToken = _playAbortToken;
         await load(_queue!.songs[prevIndex]);
+        if (playToken != _playAbortToken) return;
         await play();
       });
 
@@ -485,7 +511,9 @@ class DualPlayerEngine implements PlaybackEngine {
         }
 
         if (_queue!.songs.isNotEmpty && _queue!.currentIndex >= 0 && _queue!.currentIndex < _queue!.songs.length) {
+          final playToken = _playAbortToken;
           await load(_queue!.songs[_queue!.currentIndex]);
+          if (playToken != _playAbortToken) return;
           await play();
         }
       });
@@ -515,8 +543,8 @@ class DualPlayerEngine implements PlaybackEngine {
   Future<PlaybackResult<void>> restoreSession(PlaybackSession session) =>
       _runSafe('restoreSession', () async {
         _cancelCrossfade();
-        _masterVolume = session.volume;
-        await _activeBackend.setVolume(session.volume);
+        _volumeController.setMasterVolume(session.volume);
+        await _activeBackend.setVolume(_volumeController.effectiveVolume);
         await _activeBackend.setSpeed(session.playbackSpeed);
         if (session.currentSong != null) {
           await load(session.currentSong!);

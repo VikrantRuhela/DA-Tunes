@@ -35,6 +35,13 @@ class MockPlaybackEngine implements PlaybackEngine {
   Future<PlaybackResult<void>> setVolume(double volume) async => const PlaybackSuccess(null);
 
   @override
+  Future<PlaybackResult<void>> setDuckMultiplier(
+    double multiplier, {
+    Duration duration = Duration.zero,
+  }) async =>
+      const PlaybackSuccess(null);
+
+  @override
   Future<PlaybackResult<void>> mute() async => const PlaybackSuccess(null);
 
   @override

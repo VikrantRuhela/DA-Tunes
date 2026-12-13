@@ -1462,6 +1462,63 @@ class YouTubeMusicAdapter implements MusicSourceAdapter {
     }
   }, 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false');
 
+  static const List<yt.YoutubeApiClient> _streamClients = [
+    _visionosClient,
+    yt.YoutubeApiClient.android,
+    yt.YoutubeApiClient.androidSdkless,
+  ];
+
+  Future<yt.StreamManifest> _getStreamManifestSequential(String videoId) async {
+    Object? lastError;
+    for (int i = 0; i < _streamClients.length; i++) {
+      final client = _streamClients[i];
+      final timeout = i == 0 ? const Duration(milliseconds: 15000) : const Duration(milliseconds: 8000);
+      try {
+        // Query clients one at a time because youtube_explode_dart executes every
+        // entry in ytClients sequentially even after an earlier client succeeds.
+        final manifest = await _ytClient.videos.streamsClient
+            .getManifest(videoId, ytClients: [client])
+            .timeout(timeout);
+        if (manifest.audioOnly.isNotEmpty) {
+          return manifest;
+        }
+      } catch (e) {
+        lastError = e;
+        DALogger.warning(
+          'YouTubeMusicAdapter: Stream manifest attempt failed for "$videoId" '
+          'with client ${client.payload['context']?['client']?['clientName']}: $e',
+        );
+      }
+    }
+    throw lastError ?? Exception('No audio streams available for video "$videoId"');
+  }
+
+  AudioStream _buildAudioStreamFromManifest(
+    String trackId,
+    yt.StreamManifest manifest,
+    Duration duration,
+  ) {
+    var audioStreams = manifest.audioOnly.where((s) => s.container.name == 'mp4').toList();
+    if (audioStreams.isEmpty) {
+      audioStreams = manifest.audioOnly.toList();
+    }
+    final audioStreamInfo = audioStreams.withHighestBitrate();
+    return AudioStream(
+      id: trackId,
+      providerId: id,
+      streamUrl: audioStreamInfo.url.toString(),
+      mimeType: 'audio/${audioStreamInfo.codec.subtype}',
+      bitrate: audioStreamInfo.bitrate.bitsPerSecond,
+      duration: duration,
+      expiresAt: DateTime.now().add(const Duration(hours: 4)),
+      headers: const {},
+      quality: 'highest',
+      codec: audioStreamInfo.codec.subtype,
+      isLive: false,
+      isCached: false,
+    );
+  }
+
   @override
   Future<AudioStream> getAudioStream(String id) async {
     _checkInitialized();
@@ -1511,39 +1568,12 @@ class YouTubeMusicAdapter implements MusicSourceAdapter {
 
     // 2. Direct resolution (Always attempt first to play original ID)
     try {
-      final manifest = await _ytClient.videos.streamsClient.getManifest(
-        id,
-        ytClients: [
-          _visionosClient,
-          yt.YoutubeApiClient.android,
-          yt.YoutubeApiClient.androidSdkless,
-        ],
-      ).timeout(const Duration(milliseconds: 15000));
-      
-      var audioStreams = manifest.audioOnly.where((s) => s.container.name == 'mp4').toList();
-      if (audioStreams.isEmpty) {
-        audioStreams = manifest.audioOnly.toList();
-      }
-      final audioStreamInfo = audioStreams.withHighestBitrate();
-      final streamUrl = audioStreamInfo.url.toString();
+      final manifest = await _getStreamManifestSequential(id);
 
       // Bypassed synchronous _isStreamPlayable pre-flight check to enable instant stream URL resolution.
       // Any unplayable/forbidden stream URLs will be caught and resolved dynamically by the audio player.
 
-      return AudioStream(
-        id: id,
-        providerId: this.id,
-        streamUrl: streamUrl,
-        mimeType: 'audio/${audioStreamInfo.codec.subtype}',
-        bitrate: audioStreamInfo.bitrate.bitsPerSecond,
-        duration: originalDuration,
-        expiresAt: DateTime.now().add(const Duration(hours: 4)),
-        headers: const {},
-        quality: 'highest',
-        codec: audioStreamInfo.codec.subtype,
-        isLive: false,
-        isCached: false,
-      );
+      return _buildAudioStreamFromManifest(id, manifest, originalDuration);
     } catch (e) {
       DALogger.info('YouTubeMusicAdapter: Direct stream resolution failed for ID "$id": $e. Attempting search fallback as last resort...');
       
@@ -1563,36 +1593,10 @@ class YouTubeMusicAdapter implements MusicSourceAdapter {
 
           if (fallbackVideo != null) {
             final fallbackId = fallbackVideo.id.value;
-            final manifest = await _ytClient.videos.streamsClient.getManifest(
-              fallbackId,
-              ytClients: [
-                _visionosClient,
-                yt.YoutubeApiClient.android,
-                yt.YoutubeApiClient.androidSdkless,
-              ],
-            ).timeout(const Duration(milliseconds: 15000));
-
-            var audioStreams = manifest.audioOnly.where((s) => s.container.name == 'mp4').toList();
-            if (audioStreams.isEmpty) {
-              audioStreams = manifest.audioOnly.toList();
-            }
-            final audioStreamInfo = audioStreams.withHighestBitrate();
+            final manifest = await _getStreamManifestSequential(fallbackId);
 
             DALogger.info('YouTubeMusicAdapter: Resolved fallback stream successfully for ID "$id" via "$fallbackId"');
-            return AudioStream(
-              id: id, // Must return the original ID
-              providerId: this.id,
-              streamUrl: audioStreamInfo.url.toString(),
-              mimeType: 'audio/${audioStreamInfo.codec.subtype}',
-              bitrate: audioStreamInfo.bitrate.bitsPerSecond,
-              duration: originalDuration,
-              expiresAt: DateTime.now().add(const Duration(hours: 4)),
-              headers: const {},
-              quality: 'highest',
-              codec: audioStreamInfo.codec.subtype,
-              isLive: false,
-              isCached: false,
-            );
+            return _buildAudioStreamFromManifest(id, manifest, originalDuration);
           }
         } catch (err, stack) {
           DALogger.error('YouTubeMusicAdapter: Fallback resolution failed for query "$fallbackQuery"', err, stack);

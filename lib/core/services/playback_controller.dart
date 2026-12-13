@@ -57,6 +57,9 @@ class PlaybackController extends ChangeNotifier {
   bool _isGeneratingSmartQueue = false;
   bool _isAppendingAutoplay = false;
   QueueMode _currentQueueMode = QueueMode.smart;
+  bool _pausedByAudioFocus = false;
+  Future<bool> Function()? _onRequestAudioFocus;
+  Future<void> Function()? _onAbandonAudioFocus;
 
   PlaybackController(
     this._playbackEngine, [
@@ -148,6 +151,33 @@ class PlaybackController extends ChangeNotifier {
   PlayerSettings get settings => _settings;
   double get playbackSpeed => _playbackSpeed;
   bool get isSeeking => _isSeeking;
+  bool get pausedByAudioFocus => _pausedByAudioFocus;
+
+  void setAudioFocusCallbacks({
+    Future<bool> Function()? onRequestAudioFocus,
+    Future<void> Function()? onAbandonAudioFocus,
+  }) {
+    _onRequestAudioFocus = onRequestAudioFocus;
+    _onAbandonAudioFocus = onAbandonAudioFocus;
+  }
+
+  Future<void> setDuckMultiplier(
+    double multiplier, {
+    Duration duration = Duration.zero,
+  }) async {
+    await _playbackEngine.setDuckMultiplier(multiplier, duration: duration);
+  }
+
+  Future<bool> _ensureAudioFocus() async {
+    final callback = _onRequestAudioFocus;
+    if (callback == null) return true;
+    try {
+      return await callback();
+    } catch (e) {
+      DALogger.warning('PlaybackController: Audio focus request error: $e');
+      return true;
+    }
+  }
 
   // State Machine Validation
   bool _validateTransition(PlaybackStatus targetStatus) {
@@ -190,7 +220,9 @@ class PlaybackController extends ChangeNotifier {
     QueueMode queueMode = QueueMode.smart,
   }) async {
     _currentQueueMode = queueMode;
+    _pausedByAudioFocus = false;
     final copiedSongs = List<Song>.from(songs);
+    final bool focusGranted = autoPlay ? await _ensureAudioFocus() : true;
     
     if (_isSmartQueueActive && copiedSongs.isNotEmpty) {
       final seedSong = copiedSongs[startIndex];
@@ -206,6 +238,11 @@ class PlaybackController extends ChangeNotifier {
       );
 
       _eventController.add(clean.QueueChanged(domainQueue));
+      if (!focusGranted) {
+        _status = PlaybackStatus.paused;
+        notifyListeners();
+        return;
+      }
       notifyListeners();
 
       await _runAction('playQueue', () => _playbackEngine.playQueue(domainQueue));
@@ -224,6 +261,11 @@ class PlaybackController extends ChangeNotifier {
       );
 
       _eventController.add(clean.QueueChanged(domainQueue));
+      if (!focusGranted) {
+        _status = copiedSongs.isEmpty ? PlaybackStatus.idle : PlaybackStatus.paused;
+        notifyListeners();
+        return;
+      }
       notifyListeners();
 
       await _runAction('playQueue', () => _playbackEngine.playQueue(domainQueue));
@@ -232,6 +274,12 @@ class PlaybackController extends ChangeNotifier {
 
   Future<void> skipToQueueIndex(int index) async {
     if (index < 0 || index >= _queueSongs.length) return;
+    _pausedByAudioFocus = false;
+    final focusGranted = await _ensureAudioFocus();
+    if (!focusGranted) {
+      DALogger.warning('PlaybackController: Audio focus denied on skipToQueueIndex.');
+      return;
+    }
     _currentIndex = index;
 
     final domainQueue = domain.Queue(
@@ -518,8 +566,17 @@ class PlaybackController extends ChangeNotifier {
     _positionTimer = null;
   }
 
-  Future<void> play() async {
+  Future<void> play({bool alreadyHasFocus = false}) async {
     if (currentSong == null) return;
+    _pausedByAudioFocus = false;
+    if (!alreadyHasFocus) {
+      final focusGranted = await _ensureAudioFocus();
+      if (!focusGranted) {
+        DALogger.warning('PlaybackController: Audio focus denied; keeping playback paused.');
+        return;
+      }
+      if (currentSong == null) return;
+    }
     if (_validateTransition(PlaybackStatus.playing)) {
       _status = PlaybackStatus.playing;
       final targetVol = _settings.isMuted ? 0.0 : (_settings.volume / 100.0);
@@ -532,7 +589,30 @@ class PlaybackController extends ChangeNotifier {
     }
   }
 
-  Future<void> pause() async {
+  Future<void> resumeFromAudioFocus() async {
+    if (!_pausedByAudioFocus || currentSong == null || _status != PlaybackStatus.paused) {
+      _pausedByAudioFocus = false;
+      return;
+    }
+    _pausedByAudioFocus = false;
+    await play(alreadyHasFocus: true);
+    _eventController.add(const clean.PlaybackResumed());
+  }
+
+  Future<void> pause({
+    bool fromAudioFocus = false,
+    bool canResumeOnFocusGain = false,
+  }) async {
+    if (fromAudioFocus) {
+      final isActive = _status == PlaybackStatus.playing || _status == PlaybackStatus.buffering;
+      _pausedByAudioFocus = canResumeOnFocusGain && isActive;
+    } else {
+      _pausedByAudioFocus = false;
+      final onAbandon = _onAbandonAudioFocus;
+      if (onAbandon != null) {
+        unawaited(onAbandon().catchError((_) {}));
+      }
+    }
     if (_validateTransition(PlaybackStatus.paused)) {
       _status = PlaybackStatus.paused;
       final targetVol = _settings.isMuted ? 0.0 : (_settings.volume / 100.0);
@@ -547,10 +627,17 @@ class PlaybackController extends ChangeNotifier {
 
   Future<void> resume() async {
     await play();
-    _eventController.add(const clean.PlaybackResumed());
+    if (_status == PlaybackStatus.playing) {
+      _eventController.add(const clean.PlaybackResumed());
+    }
   }
 
   Future<void> stop() async {
+    _pausedByAudioFocus = false;
+    final onAbandon = _onAbandonAudioFocus;
+    if (onAbandon != null) {
+      unawaited(onAbandon().catchError((_) {}));
+    }
     if (_validateTransition(PlaybackStatus.idle)) {
       _status = PlaybackStatus.idle;
       final targetVol = _settings.isMuted ? 0.0 : (_settings.volume / 100.0);
@@ -562,6 +649,7 @@ class PlaybackController extends ChangeNotifier {
       _stopPositionTimer();
 
       await _runAction('stop', () => _playbackEngine.stop());
+      await _playbackEngine.setDuckMultiplier(1.0);
       _eventController.add(const clean.PlaybackStopped());
     }
   }
@@ -593,10 +681,22 @@ class PlaybackController extends ChangeNotifier {
   }
 
   Future<void> next() async {
+    _pausedByAudioFocus = false;
+    final focusGranted = await _ensureAudioFocus();
+    if (!focusGranted) {
+      DALogger.warning('PlaybackController: Audio focus denied on next.');
+      return;
+    }
     await _runAction('next', () => _playbackEngine.next());
   }
 
   Future<void> previous() async {
+    _pausedByAudioFocus = false;
+    final focusGranted = await _ensureAudioFocus();
+    if (!focusGranted) {
+      DALogger.warning('PlaybackController: Audio focus denied on previous.');
+      return;
+    }
     await _runAction('previous', () => _playbackEngine.previous());
   }
 

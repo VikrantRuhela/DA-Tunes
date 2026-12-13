@@ -7,6 +7,7 @@ import '../playback_result.dart';
 import '../platform_audio_backend.dart';
 import '../logger_service.dart';
 import '../stream_resolver.dart';
+import '../duck_volume_controller.dart';
 import '../../errors/failures.dart';
 import '../../../domain/entities/song.dart';
 import '../../../domain/entities/queue.dart';
@@ -24,6 +25,7 @@ class PlaybackEngineImpl implements PlaybackEngine {
   int _shuffledIndex = -1;
   StreamSubscription? _backendEventSub;
   String? _currentlyLoadingSongId;
+  final DuckVolumeController _volumeController = DuckVolumeController();
 
   PlaybackEngineImpl(this._backend, this._streamResolver);
 
@@ -61,6 +63,7 @@ class PlaybackEngineImpl implements PlaybackEngine {
   @override
   Future<PlaybackResult<void>> dispose() =>
       _runSafe('dispose', () async {
+        _volumeController.dispose();
         await _backendEventSub?.cancel();
         _backendEventSub = null;
         await _queueController.close();
@@ -138,15 +141,37 @@ class PlaybackEngineImpl implements PlaybackEngine {
 
   @override
   Future<PlaybackResult<void>> setVolume(double volume) =>
-      _runSafe('setVolume', () => _backend.setVolume(volume));
+      _runSafe('setVolume', () async {
+        _volumeController.setMasterVolume(volume);
+        await _backend.setVolume(_volumeController.effectiveVolume);
+      });
+
+  @override
+  Future<PlaybackResult<void>> setDuckMultiplier(
+    double multiplier, {
+    Duration duration = Duration.zero,
+  }) =>
+      _runSafe('setDuckMultiplier', () async {
+        await _volumeController.animateTo(
+          multiplier,
+          duration: duration,
+          onStep: (effectiveVol) => _backend.setVolume(effectiveVol),
+        );
+      });
 
   @override
   Future<PlaybackResult<void>> mute() =>
-      _runSafe('mute', () => _backend.mute());
+      _runSafe('mute', () async {
+        _volumeController.setMuted(true);
+        await _backend.mute();
+      });
 
   @override
   Future<PlaybackResult<void>> unmute() =>
-      _runSafe('unmute', () => _backend.unmute());
+      _runSafe('unmute', () async {
+        _volumeController.setMuted(false);
+        await _backend.setVolume(_volumeController.effectiveVolume);
+      });
 
   @override
   Stream<Queue> get onQueueChanged => _queueController.stream;
@@ -322,7 +347,8 @@ class PlaybackEngineImpl implements PlaybackEngine {
   @override
   Future<PlaybackResult<void>> restoreSession(PlaybackSession session) =>
       _runSafe('restoreSession', () async {
-        await _backend.setVolume(session.volume);
+        _volumeController.setMasterVolume(session.volume);
+        await _backend.setVolume(_volumeController.effectiveVolume);
         await _backend.setSpeed(session.playbackSpeed);
         if (session.currentSong != null) {
           await _backend.load(session.currentSong!.sourceId);
