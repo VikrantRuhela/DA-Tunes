@@ -20,6 +20,17 @@ class SystemMediaSessionManager {
   static Set<AudioDevice>? _previousDevices;
   static Timer? _positionTimer;
 
+  static AudioSession? _audioSession;
+  static AndroidAudioManager? _androidAudioManager;
+  static Future<void>? _audioSetupFuture;
+  static bool _hasAudioFocus = false;
+  static bool _hasPendingFocusRequest = false;
+  static bool _isDucked = false;
+
+  static const double _duckVolumeMultiplier = 0.25;
+  static const Duration _duckFadeOutDuration = Duration(milliseconds: 250);
+  static const Duration _duckFadeInDuration = Duration(milliseconds: 450);
+
   static clean.PlaybackStatus? _lastStatus;
   static String? _lastSongId;
   static bool? _lastIsPlaying;
@@ -27,9 +38,14 @@ class SystemMediaSessionManager {
 
   static Future<void> initialize(PlaybackController playbackController) async {
     controller = playbackController;
+    playbackController.setAudioFocusCallbacks(
+      onRequestAudioFocus: requestAudioFocusForPlayback,
+      onAbandonAudioFocus: abandonAudioFocus,
+    );
 
     if (!kIsWeb) {
-      _setupEarphoneDisconnectListener();
+      _audioSetupFuture = _setupAudioSessionAndDeviceListeners();
+      await _audioSetupFuture;
     }
 
     if (kIsWeb) return;
@@ -53,9 +69,155 @@ class SystemMediaSessionManager {
     }
   }
 
-  static Future<void> _setupEarphoneDisconnectListener() async {
+  static Future<bool> requestAudioFocusForPlayback() async {
+    if (kIsWeb) return true;
+    if (!Platform.isAndroid && !Platform.isIOS) return true;
+
+    try {
+      if (_audioSetupFuture != null) {
+        await _audioSetupFuture;
+      }
+
+      if (Platform.isAndroid) {
+        if (_hasAudioFocus) {
+          return true;
+        }
+        final manager = _androidAudioManager ??= AndroidAudioManager();
+        if (_hasPendingFocusRequest) {
+          await manager.abandonAudioFocus();
+          _hasPendingFocusRequest = false;
+        }
+
+        // Request Android audio focus with willPauseWhenDucked=true so Android 8+
+        // delivers AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK directly to our listener
+        // instead of applying abrupt OS-level ducking without smooth fades.
+        final granted = await manager.requestAudioFocus(
+          const AndroidAudioFocusRequest(
+            gainType: AndroidAudioFocusGainType.gain,
+            audioAttributes: AndroidAudioAttributes(
+              contentType: AndroidAudioContentType.music,
+              usage: AndroidAudioUsage.media,
+            ),
+            willPauseWhenDucked: true,
+            onAudioFocusChanged: _handleAndroidAudioFocusChanged,
+          ),
+        );
+        _hasAudioFocus = granted;
+        _hasPendingFocusRequest = granted;
+        _isDucked = false;
+        if (granted) {
+          await controller?.setDuckMultiplier(1.0);
+        }
+        DALogger.info('SystemMediaSessionManager: Android audio focus requested -> granted=$granted');
+        return granted;
+      }
+
+      final session = _audioSession ?? await AudioSession.instance;
+      _audioSession = session;
+      return await session.setActive(true);
+    } catch (e, stack) {
+      DALogger.error('SystemMediaSessionManager: requestAudioFocusForPlayback failed', e, stack);
+      return true;
+    }
+  }
+
+  static Future<void> abandonAudioFocus() async {
+    _hasAudioFocus = false;
+    _hasPendingFocusRequest = false;
+    _isDucked = false;
+    if (kIsWeb) return;
+    try {
+      if (Platform.isAndroid) {
+        await _androidAudioManager?.abandonAudioFocus();
+      } else if (Platform.isIOS) {
+        await _audioSession?.setActive(false);
+      }
+      await controller?.setDuckMultiplier(1.0);
+    } catch (e) {
+      DALogger.warning('SystemMediaSessionManager: abandonAudioFocus warning: $e');
+    }
+  }
+
+  @visibleForTesting
+  static Future<void> handleAndroidAudioFocusForTesting(
+    AndroidAudioFocus focus, {
+    bool hasPendingFocusRequest = true,
+  }) async {
+    if (hasPendingFocusRequest) {
+      _hasPendingFocusRequest = true;
+    }
+    await _processAndroidAudioFocusChanged(focus);
+  }
+
+  static void _handleAndroidAudioFocusChanged(AndroidAudioFocus focus) {
+    unawaited(_processAndroidAudioFocusChanged(focus));
+  }
+
+  static Future<void> _processAndroidAudioFocusChanged(AndroidAudioFocus focus) async {
+    final c = controller;
+    switch (focus) {
+      case AndroidAudioFocus.lossTransientCanDuck:
+        DALogger.info('SystemMediaSessionManager: [AudioFocus] AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK');
+        if (!_hasPendingFocusRequest) return;
+        _isDucked = true;
+        if (c != null) {
+          unawaited(c.setDuckMultiplier(_duckVolumeMultiplier, duration: _duckFadeOutDuration));
+        }
+        break;
+
+      case AndroidAudioFocus.lossTransient:
+        DALogger.info('SystemMediaSessionManager: [AudioFocus] AUDIOFOCUS_LOSS_TRANSIENT');
+        _hasAudioFocus = false;
+        _hasPendingFocusRequest = true;
+        if (c != null) {
+          final wasPlaying = c.status == clean.PlaybackStatus.playing ||
+              c.status == clean.PlaybackStatus.buffering;
+          if (wasPlaying) {
+            await c.pause(fromAudioFocus: true, canResumeOnFocusGain: true);
+          }
+          if (_isDucked) {
+            _isDucked = false;
+            await c.setDuckMultiplier(1.0);
+          }
+        }
+        break;
+
+      case AndroidAudioFocus.loss:
+        DALogger.info('SystemMediaSessionManager: [AudioFocus] AUDIOFOCUS_LOSS (permanent)');
+        _hasAudioFocus = false;
+        _hasPendingFocusRequest = false;
+        _isDucked = false;
+        if (c != null) {
+          await c.pause(fromAudioFocus: true, canResumeOnFocusGain: false);
+          await c.setDuckMultiplier(1.0);
+        }
+        break;
+
+      case AndroidAudioFocus.gain:
+        DALogger.info('SystemMediaSessionManager: [AudioFocus] AUDIOFOCUS_GAIN (ducked=$_isDucked, pausedByFocus=${c?.pausedByAudioFocus})');
+        if (!_hasPendingFocusRequest && !_isDucked && !(c?.pausedByAudioFocus ?? false)) {
+          return;
+        }
+        _hasAudioFocus = true;
+        _hasPendingFocusRequest = true;
+        if (c == null) return;
+
+        if (_isDucked) {
+          _isDucked = false;
+          unawaited(c.setDuckMultiplier(1.0, duration: _duckFadeInDuration));
+        }
+        if (c.pausedByAudioFocus) {
+          await c.setDuckMultiplier(1.0);
+          await c.resumeFromAudioFocus();
+        }
+        break;
+    }
+  }
+
+  static Future<void> _setupAudioSessionAndDeviceListeners() async {
     try {
       final session = await AudioSession.instance;
+      _audioSession = session;
       await session.configure(const AudioSessionConfiguration.music());
 
       _becomingNoisySubscription?.cancel();
@@ -68,15 +230,33 @@ class SystemMediaSessionManager {
       });
 
       _interruptionSubscription?.cancel();
-      _interruptionSubscription = session.interruptionEventStream.listen((event) {
-        if (event.begin) {
-          DALogger.info('SystemMediaSessionManager: Audio interruption started. Pausing song.');
+      if (Platform.isAndroid) {
+        _androidAudioManager ??= AndroidAudioManager();
+      } else {
+        _interruptionSubscription = session.interruptionEventStream.listen((event) {
           final c = controller;
-          if (c != null && c.status == clean.PlaybackStatus.playing) {
-            c.pause();
+          if (c == null) return;
+          if (event.begin) {
+            if (event.type == AudioInterruptionType.duck) {
+              _isDucked = true;
+              unawaited(c.setDuckMultiplier(_duckVolumeMultiplier, duration: _duckFadeOutDuration));
+            } else {
+              final canResume = event.type == AudioInterruptionType.pause &&
+                  (c.status == clean.PlaybackStatus.playing ||
+                      c.status == clean.PlaybackStatus.buffering);
+              unawaited(c.pause(fromAudioFocus: true, canResumeOnFocusGain: canResume));
+            }
+          } else {
+            if (_isDucked) {
+              _isDucked = false;
+              unawaited(c.setDuckMultiplier(1.0, duration: _duckFadeInDuration));
+            }
+            if (event.type == AudioInterruptionType.pause && c.pausedByAudioFocus) {
+              unawaited(c.resumeFromAudioFocus());
+            }
           }
-        }
-      });
+        });
+      }
 
       _devicesSubscription?.cancel();
       _devicesSubscription = session.devicesStream.listen((devices) {
@@ -201,6 +381,7 @@ class SystemMediaSessionManager {
     _interruptionSubscription?.cancel();
     _devicesSubscription?.cancel();
     controller?.removeListener(_onControllerStateChanged);
+    unawaited(abandonAudioFocus());
   }
 }
 
